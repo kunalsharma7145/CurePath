@@ -1,5 +1,7 @@
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify
 from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+import hmac
 import pickle
 import pandas as pd
 import numpy as np
@@ -11,7 +13,7 @@ app = Flask(__name__)
 # ==============================
 # SECRET KEY — reads from environment variable on Render
 # ==============================
-app.secret_key = os.environ.get("SECRET_KEY", "dev-fallback-key-change-me")
+app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32)
 
 # ==============================
 # Database Configuration
@@ -33,7 +35,7 @@ ALLOWED_EXTENSIONS = {"pdf", "png", "jpg", "jpeg", "csv"}
 class User(db.Model):
     id       = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(100), unique=True, nullable=False)
-    password = db.Column(db.String(100), nullable=False)
+    password = db.Column(db.String(255), nullable=False)
     name     = db.Column(db.String(150))
     age      = db.Column(db.Integer)
     gender   = db.Column(db.String(20))
@@ -84,9 +86,9 @@ MODEL_PATH = os.path.join(BASE_DIR, "models", "disease_model.pkl")
 try:
     model, mlb = pickle.load(open(MODEL_PATH, "rb"))
     symptom_list = list(mlb.classes_)
-    print(f"✅ Model loaded. {len(symptom_list)} symptoms found.")
+    print(f"Model loaded. {len(symptom_list)} symptoms found.")
 except Exception as e:
-    print("❌ Error loading model:", e)
+    print("Error loading model:", e)
     model, symptom_list = None, []
 
 # ==============================
@@ -119,6 +121,12 @@ workout_df.columns = workout_df.columns.str.strip()
 
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def password_matches(stored_password, password):
+    if stored_password.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored_password, password)
+    return hmac.compare_digest(stored_password, password)
 
 
 def get_prediction(selected_symptoms):
@@ -779,7 +787,7 @@ def signup():
         address  = request.form['address']
         if User.query.filter_by(username=username).first():
             return render_template("signup.html", error="Username already taken.")
-        db.session.add(User(username=username, password=password,
+        db.session.add(User(username=username, password=generate_password_hash(password),
             name=name, age=age, gender=gender, address=address))
         db.session.commit()
         return redirect(url_for('login'))
@@ -793,8 +801,11 @@ def login():
     if request.method == 'POST':
         username = request.form['username']
         password = request.form['password']
-        user = User.query.filter_by(username=username, password=password).first()
-        if user:
+        user = User.query.filter_by(username=username).first()
+        if user and password_matches(user.password, password):
+            if not user.password.startswith(("scrypt:", "pbkdf2:")):
+                user.password = generate_password_hash(password)
+                db.session.commit()
             session['user'] = username
             return redirect(url_for('home'))
         return render_template("login.html", error="Invalid username or password.")
@@ -901,7 +912,7 @@ def profile_edit():
         # Password change (optional)
         new_pass = request.form.get('new_password', '').strip()
         if new_pass:
-            user.password = new_pass
+            user.password = generate_password_hash(new_pass)
 
         db.session.commit()
         return redirect(url_for('profile'))
@@ -959,8 +970,8 @@ def logout():
 # ADMIN PANEL
 # ══════════════════════════════════════════════════════════════════════════════
 
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "curepath@admin123")
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 
 
 def admin_required(f):
@@ -977,11 +988,12 @@ def admin_required(f):
 def admin_login():
     error = None
     if request.method == 'POST':
-        if (request.form.get('username') == ADMIN_USERNAME and
-                request.form.get('password') == ADMIN_PASSWORD):
+        if (ADMIN_USERNAME and ADMIN_PASSWORD and
+                hmac.compare_digest(request.form.get('username', ''), ADMIN_USERNAME) and
+                hmac.compare_digest(request.form.get('password', ''), ADMIN_PASSWORD)):
             session['admin'] = True
             return redirect(url_for('admin_dashboard'))
-        error = "Invalid admin credentials."
+        error = "Admin access is not configured." if not ADMIN_USERNAME or not ADMIN_PASSWORD else "Invalid admin credentials."
     return render_template("admin_login.html", error=error)
 
 
